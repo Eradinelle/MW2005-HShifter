@@ -28,6 +28,7 @@
 #include <Windows.h>
 
 #include <stdio.h>
+#include <stdlib.h> // declare exit_success and exit_failure for the one-shot worker return values
 #include <stdint.h>
 
 #include "MinHook/MinHook.h"
@@ -45,7 +46,6 @@
 #define NAKED __declspec(naked)
 #define NORETURN __declspec(noreturn)
 #define GLOBAL
-#define MAYBE_UNUSED
 
 
 #define MW_FUNC_SHIFTGEAR 0x006920D0
@@ -89,9 +89,7 @@ typedef enum _GEAR_SHIFT {
     GEAR_NOCHANGE = 0xFFFFFFFF
 } GEAR_SHIFT, *PGEAR_SHIFT;
 
-GLOBAL HANDLE g_hShifterThread = NULL;
-GLOBAL MAYBE_UNUSED DWORD g_dwLastGear = 0;
-GLOBAL GetRawInputData_t oGetRawInputData = NULL;
+GLOBAL GetRawInputData_t oGetRawInputData = NULL; // retain the original raw-input trampoline while the minhook detour is active
 
 DWORD sub_404010 = MW_FUNC_SUB_404010;
 fn_ShiftGear ShiftGear = (fn_ShiftGear) MW_FUNC_SHIFTGEAR;
@@ -109,7 +107,7 @@ DWORD CallShiftGear(
  * - ignores non-keyboard raw-input events.
  * - processes only key-down events, preventing duplicate shifts on key release.
  * - makes gear mappings mutually exclusive with an else-if chain.
- * - limits forward-gear input to the six positions supported by this shifter setup.
+ * - accepts forward gear keys through seventh gear.
  * - replaces the previous magic-number conversion with a clearer mapping based on
  *   GEAR_FIRST.
  * - treats the returned RAWINPUT/RAWKEYBOARD data as read-only.
@@ -136,17 +134,27 @@ UINT WINAPI HookGetRawInputData(
         return ret;
     }
 
-    if (uiCommand != RID_INPUT || pData == NULL) {
-        return ret;
-    }
+    if (uiCommand != RID_INPUT || pData == NULL) { // ignores size requests, header requests and calls without a returned data buffer
+        return ret; // preserves the original api result without touching the caller's buffer
+    } // end non-payload guard
 
-    const RAWINPUT *pRaw = (const RAWINPUT *)pData;
+    if (ret < sizeof(RAWINPUTHEADER)) { // ensures the returned byte count can accommodate a complete raw-input header
+        return ret; // avoids dereferencing an incomplete header if the original call returned malformed data
+    } // end header-length guard
 
-    if (pRaw->header.dwType != RIM_TYPEKEYBOARD) {
-        return ret;
-    }
+    const RAWINPUT *pRaw = (const RAWINPUT *)pData; // interprets the unchanged api output as a raw-input record
 
-    const RAWKEYBOARD *keyboard = &pRaw->data.keyboard;
+    if (pRaw->header.dwType != RIM_TYPEKEYBOARD) { // ignores mouse and hid messages without interpreting their payload as keyboard data
+        return ret; // preserves all nonkeyboard raw-input behavior
+    } // end keyboard-type guard
+
+    const UINT keyboardBytes = (UINT)(FIELD_OFFSET(RAWINPUT, data) + sizeof(RAWKEYBOARD)); // calculates the minimum valid keyboard-record size including its header
+
+    if (ret < keyboardBytes || pRaw->header.dwSize < keyboardBytes || pRaw->header.dwSize > ret) { // rejects a truncated or internally inconsistent keyboard record
+        return ret; // never reads the keyboard payload when its full contents were not returned
+    } // end keyboard-length guard
+
+    const RAWKEYBOARD *keyboard = &pRaw->data.keyboard; // accesses the keyboard payload only after validating its size
 
     if (keyboard->Flags & RI_KEY_BREAK) {
         return ret;
@@ -158,7 +166,7 @@ UINT WINAPI HookGetRawInputData(
         CallShiftGear(GEAR_NEUTRAL);
     } else if (vkCode == '0') {
         CallShiftGear(GEAR_REVERSE);
-    } else if (vkCode >= '1' && vkCode <= '6') {
+    } else if (vkCode >= '1' && vkCode <= '7') { // added 7th gear
         CallShiftGear(
             (DWORD)(vkCode - '1') + (DWORD)GEAR_FIRST
         );
@@ -179,18 +187,32 @@ UINT WINAPI HookGetRawInputData(
  *
  * for diagnostics only.
  */
-static VOID ReportMinHookError(
-    const char *operation,
-    MH_STATUS status
-) {
-    fprintf(
-        stderr,
-        "%s(): %s (%d)\n",
-        operation,
-        MH_StatusToString(status),
-        (int)status
-    );
-}
+static VOID ReportMinHookError( // emits an actionable minhook failure through debugger output and the optional stderr stream
+    const char *operation, // identifies the minhook operation that failed
+    MH_STATUS status // preserves the exact minhook status rather than using a windows error code
+) { // begin minhook diagnostic reporting
+    char message[256]; // reserves a bounded buffer for the diagnostic message
+    _snprintf_s(message, sizeof(message), _TRUNCATE, "[MW2005-HShifter] %s: %s (%d)\n", operation, MH_StatusToString(status), (int)status); // formats a bounded message with the symbolic and numeric minhook result
+    OutputDebugStringA(message); // exposes the failure to visual studio, debugview and compatible debugger listeners
+    fprintf(stderr, "%s", message); // also writes to stderr when the host process provides a usable stream
+} // end reportminhookerror
+
+static VOID ReportWindowsError( // reports an error from a windows api
+    const char *operation, // identifies which windows api failed
+    DWORD errorCode // receives the getlasterror value captured immediately after that api failed
+) { // begin windows diagnostic reporting
+    char message[256];
+    _snprintf_s(message, sizeof(message), _TRUNCATE, "[MW2005-HShifter] %s: Windows error %lu\n", operation, (unsigned long)errorCode);
+    OutputDebugStringA(message);
+    fprintf(stderr, "%s", message);
+} // end reportwindowserror
+
+static VOID RollbackMinHookInitialization(VOID) { // releases minhook state after a failed initialization step
+    MH_STATUS status = MH_Uninitialize(); // requests removal of minhook's initialized state
+    if (status != MH_OK) { // detects cleanup failure
+        ReportMinHookError("MH_Uninitialize during rollback", status); // makes the incomplete rollback visible to a debugger
+    } // end rollback diagnostic guard
+} // end rollbackminhookinitialization
 
 /**
  * @brief installs the GetRawInputData detour with improved error handling and
@@ -219,7 +241,7 @@ BOOLEAN InstallRawInputHook(VOID)
 {
     MH_STATUS mhStatus = MH_Initialize();
 
-    if (mhStatus != MH_OK) { // requires a fresh successful initialization exactly once
+    if (mhStatus != MH_OK) { // requires a fresh successful initialization once
         ReportMinHookError( // reports the actual minhook result
             "MH_Initialize", // identifies the failed operation
             mhStatus // supplies the returned status
@@ -233,13 +255,9 @@ BOOLEAN InstallRawInputHook(VOID)
     );
 
     if (hUser32 == NULL) { // detects failure to locate user32
-        fprintf( // reports the windows-api error
-            stderr,
-            "GetModuleHandleA(): Windows error %lu\n", // labels the relevant windows error code
-            GetLastError()
-        );
+        ReportWindowsError("GetModuleHandleA(user32.dll)", GetLastError()); // reports the actual windows error before another api can overwrite it
 
-        (VOID)MH_Uninitialize(); // releases the minhook instance initialized above
+        RollbackMinHookInitialization(); // cleans up initialized minhook state and diagnose any rollback error
         return FALSE; // stops because the target module is unavailable
     }
 
@@ -249,13 +267,9 @@ BOOLEAN InstallRawInputHook(VOID)
     ); // stores the target function address
 
     if (pTarget == NULL) { // detects failure to resolve the export
-        fprintf(
-            stderr,
-            "GetProcAddress(): Windows error %lu\n",
-            GetLastError()
-        );
+        ReportWindowsError("GetProcAddress(GetRawInputData)", GetLastError());
 
-        (VOID)MH_Uninitialize();
+        RollbackMinHookInitialization();
         return FALSE;
     }
 
@@ -272,7 +286,7 @@ BOOLEAN InstallRawInputHook(VOID)
         );
 
         oGetRawInputData = NULL; // prevents accidental use of an invalid trampoline pointer
-        (VOID)MH_Uninitialize(); // releases minhook because no active hook was created
+        RollbackMinHookInitialization();
         return FALSE;
     }
 
@@ -286,12 +300,21 @@ BOOLEAN InstallRawInputHook(VOID)
             mhStatus
         );
 
-        (VOID)MH_RemoveHook(pTarget);
-        oGetRawInputData = NULL;
-        (VOID)MH_Uninitialize();
-        return FALSE;
+        MH_STATUS removeStatus = MH_RemoveHook(pTarget); // removes the created detour after enablement fails
+        if (removeStatus != MH_OK) {
+            ReportMinHookError("MH_RemoveHook after MH_EnableHook", removeStatus); // identifies a hook that may still need cleanup
+        } // end removal-diagnostic guard
+        MH_STATUS uninitStatus = MH_Uninitialize(); // releases minhook-owned state after attempting to remove the hook
+        if (uninitStatus != MH_OK) { // detects a failed library cleanup
+            ReportMinHookError("MH_Uninitialize after MH_EnableHook", uninitStatus); // records a potentially incomplete rollback
+        } // end uninitialize-diagnostic guard
+        if (removeStatus == MH_OK || uninitStatus == MH_OK) { // clears the trampoline only after its hook has been removed or minhook fully shut down
+            oGetRawInputData = NULL; // avoids retaining a stale original-function trampoline
+        } // end trampoline cleanup guard
+        return FALSE; // reports initialization failure
     }
 
+    OutputDebugStringA("[MW2005-HShifter] Raw-input hook installed: reverse, neutral and gears 1-7.\n"); // reports successful initialization once
     return TRUE; // reports that the raw-input hook is active
 }
 
@@ -300,7 +323,7 @@ DWORD *__cdecl sub_5D49F0( // defines a helper corresponding to game code origin
     int a2, // receives the numeric start address of the sorted record array
     int a3, // receives the numeric end address immediately after the final record
     DWORD *a4 // points to a two-dword search record whose first dword is the desired key
-) { // begins the binary-search helper
+) {
     int v4; // tracks the start address of the current search range
     int v5; // tracks the number of eight-byte records in the current search range
     int v6; // stores the midpoint record index
@@ -317,10 +340,10 @@ DWORD *__cdecl sub_5D49F0( // defines a helper corresponding to game code origin
         } else { // handles a midpoint key that is smaller than the requested key
             v4 += 8 * v6 + 8; // moves the range start to the record immediately after the midpoint
             v5 += -1 - v6; // removes the midpoint and lower half from the remaining record count
-        } // ends midpoint comparison
+        } // end midpoint comparison
     }
 
-    result = a1; // prepares to return the output-storage pointer supplied by the caller
+    result = a1; // output-storage pointer supplied by the caller
     *a1 = v4; // writes the resulting record address into the caller's variable
     return result; // returns the same output-storage pointer
 }
@@ -336,7 +359,7 @@ DWORD *__cdecl sub_5D49F0( // defines a helper corresponding to game code origin
  PDWORD sub_5D59F0( // defines a second reconstructed game helper originally associated with address 0x005d59f0
     DWORD *thisptr, // points to the game's registry object or container-like data structure
     DWORD *a2 // initially contains the desired key value represented as a pointer
-) { // begins exact registry lookup
+) {
     DWORD *v2; // stores the record-array end pointer
     DWORD *v3; // preserves the original requested key because a2 will later be overwritten
     int v5; // stores the numeric record-array begin address
@@ -353,7 +376,7 @@ DWORD *__cdecl sub_5D49F0( // defines a helper corresponding to game code origin
         v5, // supplies the record-array begin address
         (DWORD) v2, // supplies the record-array end address
         v6 // supplies the temporary record whose first dword is the desired key
-    ); // completes the lower-bound search
+    );
 
     if (a2 == v2 || (DWORD *) *a2 != v3) // rejects end-of-range and nonmatching lower-bound results
         return 0; // reports that the registry contains no exact entry for this key
@@ -430,8 +453,8 @@ DWORD *GetVehicleObject(VOID)
  *
  * changes:
  * - validates the requested internal gear value before entering game code.
- * - limits accepted values to reverse, neutral, and first through sixth for the
- *   current six-speed shifter configuration.
+ * - accepts reverse, neutral, and first through seventh gear in the
+ *   shared direct-selection protocol.
  * - returns GEAR_NOCHANGE immediately when an unsupported gear value is supplied.
  * - continues to verify that GetVehicleObject() returned a usable object before
  *   calling the game's fixed ShiftGear address.
@@ -450,7 +473,7 @@ DWORD *GetVehicleObject(VOID)
 DWORD CallShiftGear(
     DWORD dwTargetGear
 ) {
-    if (dwTargetGear > (DWORD)GEAR_SIXTH) { // rejects values outside reverse, neutral, and first through sixth
+    if (dwTargetGear > (DWORD)GEAR_SEVENTH) { // rejects values above the seventh-gear enum while allowing reverse and neutral
         return GEAR_NOCHANGE;
     }
 
@@ -488,14 +511,14 @@ DWORD CallShiftGear(
  DWORD WINAPI ShifterThread(
     LPVOID lpParam
 ) {
-    if (!InstallRawInputHook()) {
-        printf(
-            "[-] Failed to install raw input hook\n"
-        );
-        return EXIT_FAILURE;
-    }
+    (VOID)lpParam; // explicitly acknowledges the unused worker-thread parameter
 
-    return EXIT_SUCCESS;
+    if (!InstallRawInputHook()) { // installs the hook outside dllmain so minhook can safely coordinate with other threads
+        OutputDebugStringA("[MW2005-HShifter] Raw-input hook installation failed; direct gear selection is disabled.\n");
+        return EXIT_FAILURE;
+    } // end initialization guard
+
+    return EXIT_SUCCESS; // terminates the one-shot worker while leaving the installed hook active
 }
 
 /**
@@ -511,30 +534,30 @@ DWORD CallShiftGear(
     LPVOID lpReserved
 
 ) {
+    (VOID)hModule; // acknowledges the unused module handle while retaining the required dllmain signature
+    (VOID)lpReserved; // acknowledges the unused loader-reserved argument
+
     switch (ul_reason_for_call) {
 
-        case DLL_PROCESS_ATTACH: // handles the first loading of this asi into speed.exe
+        case DLL_PROCESS_ATTACH: { // introduces a block so the thread handle may be declared legally after a c switch label
 
-            g_hShifterThread = CreateThread( // creates a worker thread to install the minhook detour
+            HANDLE shifterThread = CreateThread( // creates the one-shot hook installer without keeping a process-lifetime thread handle
                 NULL, // uses default thread security attributes
                 0, // uses the default initial stack size
                 ShifterThread, // identifies the function at which the new thread begins execution
                 NULL, // passes no custom argument to the thread
                 0, // starts the thread immediately rather than suspended
                 NULL // does not request the newly assigned thread identifier
-            ); // stores the returned thread handle globally
+            );
 
-            if (NULL == g_hShifterThread) { // detects failure to create the initialization thread
-                MessageBoxA(
-                    NULL, // creates an unowned message box
-                    "Failed to initialize H-Shifter",
-                    "Error", // title
-                    MB_OK | MB_ICONERROR // requests an ok button and error icon
-                );
-                return FALSE; // tells the loader that dll initialization failed
-            }
+            if (shifterThread == NULL) { // failure to create the hook installation worker
+                OutputDebugStringA("[MW2005-HShifter] CreateThread failed; hook installation did not start.\n");
+                return FALSE; // rejects dll initialization because no hook installer exists
+            } // end worker-creation guard
 
-            break;
+            CloseHandle(shifterThread); // releases the thread-object handle without stopping or waiting for the worker
+            break; // returns from dllmain so the worker can begin after the loader lock is released
+        } // end process-attach scope
 
         case DLL_THREAD_ATTACH:
             break;
@@ -542,8 +565,8 @@ DWORD CallShiftGear(
         case DLL_THREAD_DETACH:
             break;
 
-        case DLL_PROCESS_DETACH:
-            break;
+        case DLL_PROCESS_DETACH: // handles dll detachment without deadlocking the loader
+            break; // never disable or remove minhook patches under the loader lock; process-exit cleanup is handled by windows
     }
 
     return TRUE;
