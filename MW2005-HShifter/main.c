@@ -2,6 +2,7 @@
 /// MIT License
 /// 
 /// Copyright (c) 2025 x0reaxeax
+/// Copyright (c) 2026 Eradinelle
 /// 
 /// Permission is hereby granted, free of charge, to any person obtaining a copy
 /// of this software and associated documentation files (the "Software"), to deal
@@ -24,6 +25,9 @@
 /// 
 /// H-Shifter emulation for Need for Speed: Most Wanted (2005)
 /// https://github.com/x0reaxeax/MW2005-HShifter
+/// 
+/// RealManual maintained fork
+/// https://github.com/Eradinelle/MW2005-HShifter
 
 #include <Windows.h>
 
