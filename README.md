@@ -153,10 +153,8 @@ These changes avoid inspecting uninitialized query results and reject unsuitable
 | File | Documentation or formatting changes |
 | --- | --- |
 | `MinHook/buffer.c` | Documents executable-memory blocks, trampoline slots and the revised executable-address validation. |
-| `MinHook/buffer.h` | Adds spacing between existing function declarations. |
 | `MinHook/hook.c` | Explains hook registry allocation, thread enumeration and suspension, instruction-pointer translation, synchronization, patching, queued operations and cleanup. These mechanisms are inherited; no executable-code changes were made in this file. |
 | `MinHook/trampoline.c` | Explains instruction decoding, relocation, relative jumps, jump-back generation and instruction-boundary tracking without modifying the existing trampoline algorithm. |
-| `MinHook/trampoline.h` | Adds spacing around existing declarations. |
 | `MinHook/hde/hde32.c` | Documents the x86 compilation guard, decoder inputs, lookup tables, local variables and result initialization without changing the decoder. |
 
 The supporting-file changes above are based on a cumulative Git comparison against the original author's repository. The public `MinHook.h` interface and the other HDE files are unchanged in that comparison. The original MinHook thread-enumeration failure handling, suspension tracking, partial-list cleanup and hook-removal instruction-pointer translation are not new features of this fork. Existing third-party copyright and license notices are retained.
