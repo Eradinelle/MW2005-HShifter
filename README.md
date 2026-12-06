@@ -41,17 +41,22 @@ Recommended layout (ASI loader files depend on the loader used):
 ```text
 Need for Speed Most Wanted/
 ├── speed.exe
-├── scripts/
-    └── MW2005-HShifter.asi
+└── scripts/
+    ├── MW2005-HShifter.asi
     └── RealManual/
         ├── RealManual.ahk
         ├── RealManual.ini
-        ├── RealManual_DeviceIdentityProbe.ahk
-        ├── RealManual_GremlinSignalSetup.ahk
-        ├── RealManual_GremlinGamepad.py
-        ├── RealManual_GremlinSimrig.py
-        ├── RealManual_InputDetector.ahk
-        └── RealManual_SetHandbrake.ahk
+        ├── Gremlin/
+        │   ├── RealManual_Gremlin_Gamepad.py
+        │   ├── RealManual_Gremlin_SimRig.py
+        │   ├── RealManual_GremlinSignalSetup.ahk
+        │   ├── RealManual_SetHandbrake.ahk
+        │   └── Profiles/
+        │       ├── NFSMW Gamepad.xml
+        │       └── NFSMW SimRig.xml
+        └── Utility/
+            ├── RealManual_DeviceIdentityProbe.ahk
+            └── RealManual_InputDetector.ahk
 ```
 
 RealManual's folder may be located elsewhere; the ASI belongs in the game's loader-scanned directory. The Gremlin XML templates and their setup are documented in the [RealManual README](https://github.com/Eradinelle/RealManual#readme).
@@ -74,7 +79,7 @@ The valid protocol ends at seventh gear. This does not add gear ratios or a seve
 
 ## Changes from the Original MW2005-HShifter Source
 
-The following describes the maintained implementation cumulatively, rather than only the differences between two releases of this fork.
+The following describes the maintained implementation cumulatively.
 
 ### Direct gear selection and raw-input validation (`main.c`)
 
